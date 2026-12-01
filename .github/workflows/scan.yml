@@ -1,0 +1,310 @@
+# VetMyApp scan (template 3), the proven scan. Customers' .github/workflows/vetmyapp.yml calls this
+# file at a commit; it runs in their GitHub, on their own Actions minutes, and sends VetMyApp only what it found:
+# rule names, file paths, line numbers and package versions. Never their code, never a key's value. GitHub's signed
+# token says this file, at this commit, ran in that repository, so VetMyApp can count the report as a proven check.
+name: VetMyApp scan
+
+on:
+  workflow_call:
+    inputs:
+      ingest-url:
+        description: VetMyApp's upload address (the Connect page writes it)
+        type: string
+        required: true
+      audit:
+        description: Also run the System Audit's code check
+        type: boolean
+        default: false
+    secrets:
+      VETMYAPP_TOKEN:
+        description: The project's upload key
+        required: true
+
+permissions: {}
+
+jobs:
+  scan:
+    name: VetMyApp scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # GitHub's signed token: VetMyApp's proof that this scan ran here
+    steps:
+      - name: Check out the code (the whole history, for leaked keys)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install the scanners (pinned versions, checksums checked)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/vetmyapp/bin" "$RUNNER_TEMP/vetmyapp/dl" "$RUNNER_TEMP/vetmyapp/out"
+          date -u +%Y-%m-%dT%H:%M:%SZ > "$RUNNER_TEMP/vetmyapp/out/started"
+          cd "$RUNNER_TEMP/vetmyapp/dl"
+          get() {
+            curl -sSfL --retry 3 -o "$2" "$1"
+            echo "$3  $2" | sha256sum -c - > /dev/null || { echo "::error::Checksum mismatch for $2"; exit 1; }
+          }
+          get https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz gitleaks.tar.gz \
+            5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba
+          tar -xzf gitleaks.tar.gz gitleaks && install -m 0755 gitleaks ../bin/gitleaks
+          get https://github.com/google/osv-scanner/releases/download/v2.7.0/osv-scanner_linux_amd64 osv-scanner \
+            160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b
+          install -m 0755 osv-scanner ../bin/osv-scanner
+          get https://github.com/zizmorcore/zizmor/releases/download/v1.31.1/zizmor-x86_64-unknown-linux-gnu.tar.gz zizmor.tar.gz \
+            d185f726bdaf92df78273217dfdd24ebcd6b0ef48cf3ce776ff5762b6e138c99
+          tar -xzf zizmor.tar.gz zizmor && install -m 0755 zizmor ../bin/zizmor
+
+      - name: Install the code checker (System Audit only; pinned, checksum checked)
+        if: inputs.audit
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/vetmyapp/dl"
+          get() {
+            curl -sSfL --retry 3 -o "$2" "$1"
+            echo "$3  $2" | sha256sum -c - > /dev/null || { echo "::error::Checksum mismatch for $2"; exit 1; }
+          }
+          get https://github.com/opengrep/opengrep/releases/download/v1.33.1/opengrep_manylinux_x86 opengrep \
+            46e8133cc490f9f50518061590ce2f6be5a08afaeda034471c0ceda4b3899808
+          install -m 0755 opengrep ../bin/opengrep
+
+      - name: Use VetMyApp's settings, not the repository's (in this copy only)
+        run: |
+          set -euo pipefail
+          find . -path ./.git -prune -o -type f \( -name .gitleaks.toml -o -name .gitleaksignore -o -name osv-scanner.toml -o -name .semgrepignore \) -print > "$RUNNER_TEMP/vetmyapp/out/settings.txt"
+          while IFS= read -r f; do rm -f -- "$f"; done < "$RUNNER_TEMP/vetmyapp/out/settings.txt"
+          mkdir -p .git/info
+          printf '* !diff\n' >> .git/info/attributes
+          printf '[extend]\nuseDefault = true\n' > "$RUNNER_TEMP/vetmyapp/gitleaks.toml"
+          : > "$RUNNER_TEMP/vetmyapp/osv-scanner.toml"
+          : > "$RUNNER_TEMP/vetmyapp/gitleaksignore"
+
+      - name: Leaked keys and passwords (gitleaks)
+        run: |
+          set +e
+          "$RUNNER_TEMP/vetmyapp/bin/gitleaks" git --redact --no-banner --exit-code 0 --log-level warn \
+            --config "$RUNNER_TEMP/vetmyapp/gitleaks.toml" --gitleaks-ignore-path "$RUNNER_TEMP/vetmyapp/gitleaksignore" --ignore-gitleaks-allow \
+            --report-format json --report-path "$RUNNER_TEMP/vetmyapp/out/gitleaks.json" .
+          echo $? > "$RUNNER_TEMP/vetmyapp/out/gitleaks.exit"
+          exit 0
+
+      - name: Packages with known holes (OSV-Scanner)
+        run: |
+          set +e
+          "$RUNNER_TEMP/vetmyapp/bin/osv-scanner" scan source -r --no-ignore --config "$RUNNER_TEMP/vetmyapp/osv-scanner.toml" --format json \
+            --output-file "$RUNNER_TEMP/vetmyapp/out/osv.json" . > "$RUNNER_TEMP/vetmyapp/out/osv.log" 2>&1
+          echo $? > "$RUNNER_TEMP/vetmyapp/out/osv.exit"
+          exit 0
+
+      - name: Unsafe GitHub automation (zizmor)
+        run: |
+          set +e
+          "$RUNNER_TEMP/vetmyapp/bin/zizmor" --offline --no-config --no-ignores --collect=all --format json .github/workflows \
+            > "$RUNNER_TEMP/vetmyapp/out/zizmor.json" 2> "$RUNNER_TEMP/vetmyapp/out/zizmor.log"
+          echo $? > "$RUNNER_TEMP/vetmyapp/out/zizmor.exit"
+          exit 0
+
+      - name: Risky code (Opengrep, with VetMyApp rules)
+        if: inputs.audit
+        run: |
+          set +e
+          cat > "$RUNNER_TEMP/vetmyapp/rules.json" <<'VETMYAPP_RULES'
+          {"rules":[{"id":"vetmyapp-secret-env-in-client","languages":["javascript","typescript"],"severity":"ERROR","message":"A secret key is read by code that ships to the browser.","patterns":[{"pattern-either":[{"pattern":"import.meta.env.$NAME"},{"pattern":"process.env.$NAME"}]},{"metavariable-regex":{"metavariable":"$NAME","regex":"^(VITE_|NEXT_PUBLIC_|EXPO_PUBLIC_|REACT_APP_)[A-Z0-9_]*(SERVICE_ROLE|SECRET|PRIVATE)"}}]},{"id":"vetmyapp-tls-check-off","languages":["regex"],"severity":"WARNING","message":"Connection checks are turned off.","pattern-regex":"rejectUnauthorized\\s*:\\s*false|NODE_TLS_REJECT_UNAUTHORIZED\\s*=\\s*.?0","paths":{"include":["*.js","*.jsx","*.mjs","*.cjs","*.ts","*.tsx","*.mts","*.cts"]}},{"id":"vetmyapp-eval","languages":["javascript","typescript"],"severity":"WARNING","message":"Code builds and runs code from text.","pattern-either":[{"pattern":"eval(...)"},{"pattern":"new Function(...)"}]},{"id":"vetmyapp-raw-html","languages":["regex"],"severity":"WARNING","message":"Raw HTML is put on the page.","pattern-regex":"dangerouslySetInnerHTML|\\.innerHTML\\s*=[^=]","paths":{"include":["*.js","*.jsx","*.mjs","*.cjs","*.ts","*.tsx","*.mts","*.cts"]}},{"id":"vetmyapp-cors-any-origin","languages":["regex"],"severity":"WARNING","message":"Any website may call this server.","pattern-regex":"Access-Control-Allow-Origin.{0,4}[:,]\\s*.\\*.","paths":{"include":["*.js","*.jsx","*.mjs","*.cjs","*.ts","*.tsx","*.mts","*.cts"]}}]}
+          VETMYAPP_RULES
+          "$RUNNER_TEMP/vetmyapp/bin/opengrep" scan --config "$RUNNER_TEMP/vetmyapp/rules.json" --disable-nosem --no-git-ignore --json \
+            --output "$RUNNER_TEMP/vetmyapp/out/opengrep.json" --quiet . > "$RUNNER_TEMP/vetmyapp/out/opengrep.log" 2>&1
+          echo $? > "$RUNNER_TEMP/vetmyapp/out/opengrep.exit"
+          exit 0
+
+      - name: Prepare the upload (findings only)
+        env:
+          VETMYAPP_AUDIT: ${{ inputs.audit }}
+        run: |
+          cat > "$RUNNER_TEMP/vetmyapp/report.cjs" <<'VETMYAPP_SCRIPT'
+          'use strict';
+          const fs = require('fs');
+          const path = require('path');
+          const OUT = path.join(process.env.RUNNER_TEMP, 'vetmyapp', 'out');
+          const MAX = 500;
+          const read = (f) => { try { return fs.readFileSync(path.join(OUT, f), 'utf8'); } catch (e) { return null; } };
+          const json = (f) => { const t = read(f); if (t === null || t.trim() === '') return null; try { return JSON.parse(t); } catch (e) { return null; } };
+          const exitCode = (f) => { const t = read(f); return t === null ? null : Number.parseInt(t.trim(), 10); };
+          const clip = (s, n) => (typeof s === 'string' || typeof s === 'number' ? String(s).replace(/[\u0000-\u001f\u007f]/g, '').slice(0, n) : undefined);
+          // VetMyApp keeps only plain ASCII from the repository (the server refuses anything else); any other character
+          // becomes "_", so a file with an unusual name is still reported, under a plain name.
+          const only = (s, n, bad) => { const t = clip(s, n); return t ? t.replace(bad, '_') : undefined; };
+          const packageName = (s) => only(s, 214, /[^A-Za-z0-9@\/._:+~=-]/g);
+          const version = (s) => only(s, 64, /[^A-Za-z0-9._:+~-]/g);
+          const ws = (process.env.GITHUB_WORKSPACE || '').replace(/\\/g, '/');
+          const rel = (p) => {
+            if (typeof p !== 'string' || !p) return undefined;
+            let r = p.replace(/\\/g, '/');
+            if (ws && r.indexOf(ws + '/') === 0) r = r.slice(ws.length + 1);
+            r = r.replace(/[^A-Za-z0-9 ._\-\/@+=,~#%()[\]$]/g, '_').replace(/ {2,}/g, ' ');
+            const parts = r.split('/').map((s) => s.trim().slice(0, 150).trim()).filter((s) => s && s !== '.' && s !== '..');
+            return parts.join('/').slice(0, 300).replace(/[\/ ]+$/, '') || undefined;
+          };
+          const ref = (s) => {
+            const m = /^refs\/(heads|tags|pull)\/(.+)$/.exec(String(s || ''));
+            return m ? 'refs/' + m[1] + '/' + m[2].replace(/[^A-Za-z0-9._\/@+=,#%-]/g, '_').slice(0, 240) : 'refs/heads/unknown';
+          };
+          const line = (n) => (Number.isInteger(n) && n >= 1 && n <= 10000000 ? n : undefined);
+          const rule = (s) => (clip(s, 120) || 'unknown').replace(/[^A-Za-z0-9._:\/@+-]/g, '-');
+          const tools = [];
+          const findings = [];
+          let truncated = false;
+          const add = (f) => {
+            if (findings.length >= MAX) { truncated = true; return; }
+            const kept = {};
+            for (const k of Object.keys(f)) if (f[k] !== undefined) kept[k] = f[k];
+            findings.push(kept);
+          };
+
+          { // gitleaks: rule, file, line and commit only
+            const code = exitCode('gitleaks.exit');
+            const data = json('gitleaks.json');
+            const ok = code === 0 && Array.isArray(data);
+            tools.push({ name: 'gitleaks', version: "8.21.2", status: ok ? 'completed' : 'failed' });
+            if (ok) for (const f of data) {
+              add({ tool: 'gitleaks', rule: rule(f.RuleID), file: rel(f.File) || 'unknown', line: line(f.StartLine),
+                commit: /^[0-9a-f]{40}$/.test(String(f.Commit || '')) ? f.Commit : undefined });
+            }
+          }
+
+          { // OSV-Scanner: 0 nothing found, 1 something found, 128 no lockfile to check (reported as "nothing to check",
+            // never as "checked, nothing found")
+            const code = exitCode('osv.exit');
+            const data = json('osv.json');
+            const ok = (code === 0 || code === 1) && data !== null && Array.isArray(data.results);
+            tools.push({ name: 'osv-scanner', version: "2.7.0", status: ok ? 'completed' : code === 128 ? 'skipped' : 'failed' });
+            const RATING = { CRITICAL: 'critical', HIGH: 'high', MODERATE: 'medium', MEDIUM: 'medium', LOW: 'low' };
+            const ORDER = ['critical', 'high', 'medium', 'low'];
+            if (ok) for (const r of data.results) {
+              const file = rel(r.source && r.source.path) || 'unknown';
+              for (const p of r.packages || []) {
+                const pkg = p.package || {};
+                const groups = p.dependency_groups || pkg.dependency_groups || [];
+                const dev = groups.length > 0 && groups.every((g) => g === 'dev' || g === 'optional-dev');
+                for (const g of p.groups || []) {
+                  const ids = g.ids || [];
+                  const main = ids.find((i) => String(i).indexOf('GHSA-') === 0) || ids[0];
+                  if (!main) continue;
+                  const vulns = (p.vulnerabilities || []).filter((v) => ids.indexOf(v.id) >= 0);
+                  let fixed;
+                  let rating;
+                  for (const v of vulns) {
+                    const word = RATING[String(((v.database_specific || {}).severity) || '').toUpperCase()];
+                    if (word && (!rating || ORDER.indexOf(word) < ORDER.indexOf(rating))) rating = word;
+                    for (const a of v.affected || []) {
+                      if (!a.package || a.package.name !== pkg.name) continue;
+                      for (const range of a.ranges || []) for (const e of range.events || []) if (e.fixed && !fixed) fixed = e.fixed;
+                    }
+                  }
+                  const score = clip(g.max_severity, 10);
+                  add({ tool: 'osv-scanner', rule: rule(main), file, package: packageName(pkg.name) || 'unknown',
+                    version: version(pkg.version) || 'unknown', ecosystem: (clip(pkg.ecosystem, 32) || 'unknown').replace(/[^A-Za-z0-9._: -]/g, '-'),
+                    fixed: version(fixed), score: score || undefined, rating, dev: dev || undefined,
+                    malicious: ids.some((i) => String(i).indexOf('MAL-') === 0) || undefined });
+                }
+              }
+            }
+          }
+
+          { // zizmor: 0 nothing found, 10 to 14 something found
+            const code = exitCode('zizmor.exit');
+            const data = json('zizmor.json');
+            const ok = (code === 0 || (code >= 10 && code <= 14)) && Array.isArray(data);
+            tools.push({ name: 'zizmor', version: "1.31.1", status: ok ? 'completed' : 'failed' });
+            const LEVEL = { High: 'high', Medium: 'medium', Low: 'low', Informational: 'informational' };
+            const SURE = { High: 'high', Medium: 'medium', Low: 'low' };
+            // zizmor runs with --no-ignores, so the repository's ignore comments and settings hide nothing; a finding that
+            // still says it was ignored is reported all the same.
+            if (ok) for (const f of data) {
+              const locs = f.locations || [];
+              const loc = locs.find((l) => l.symbolic && l.symbolic.kind === 'Primary') || locs[0] || {};
+              const key = (loc.symbolic && loc.symbolic.key && loc.symbolic.key.Local) || {};
+              const start = loc.concrete && loc.concrete.location && loc.concrete.location.start_point;
+              const det = f.determinations || {};
+              add({ tool: 'zizmor', rule: rule(f.ident), file: rel(key.verbatim_path || key.given_path || key.prefix) || '.github/workflows',
+                line: line(start ? start.row + 1 : undefined), level: LEVEL[det.severity] || 'unknown', confidence: SURE[det.confidence] || 'unknown' });
+            }
+          }
+
+          if (process.env.VETMYAPP_AUDIT === 'true') { // Opengrep with VetMyApp's rules
+            const code = exitCode('opengrep.exit');
+            const data = json('opengrep.json');
+            // A file it could not read counts as not finished: a clean result needs every file read.
+            const ok = (code === 0 || code === 1) && data !== null && Array.isArray(data.results) && Array.isArray(data.errors) && data.errors.length === 0;
+            tools.push({ name: 'opengrep', version: "1.33.1", status: ok ? 'completed' : 'failed' });
+            if (ok) for (const r of data.results) {
+              add({ tool: 'opengrep', rule: rule(String(r.check_id || '').split('.').pop()), file: rel(r.path) || 'unknown', line: line(r.start && r.start.line) });
+            }
+          }
+
+          const startedText = (read('started') || '').trim();
+          const report = {
+            schema: 'vetmyapp.scan/1',
+            template: "3",
+            repository: process.env.GITHUB_REPOSITORY,
+            commit: process.env.GITHUB_SHA,
+            ref: ref(process.env.GITHUB_REF),
+            run_id: process.env.GITHUB_RUN_ID,
+            run_attempt: process.env.GITHUB_RUN_ATTEMPT,
+            started_at: /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(startedText) ? startedText : new Date().toISOString(),
+            finished_at: new Date().toISOString(),
+            truncated: truncated,
+            tools: tools,
+            findings: findings,
+          };
+          fs.writeFileSync(path.join(OUT, 'report.json'), JSON.stringify(report));
+          const per = {};
+          for (const f of findings) per[f.tool] = (per[f.tool] || 0) + 1;
+          for (const t of tools) console.log(t.name + ' ' + t.version + ': ' + (t.status === 'completed' ? (per[t.name] || 0) + ' found' : t.status === 'skipped' ? 'nothing to check' : 'did not finish'));
+          console.log('The upload holds rule names, file paths, line numbers and package versions only.');
+          VETMYAPP_SCRIPT
+          node "$RUNNER_TEMP/vetmyapp/report.cjs"
+
+      - name: Send the findings to VetMyApp, with GitHub's proof that this scan ran here
+        env:
+          VETMYAPP_TOKEN: ${{ secrets.VETMYAPP_TOKEN }}
+          INGEST_URL: ${{ inputs.ingest-url }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VETMYAPP_TOKEN:-}" ]; then
+            echo "::error::Add the VETMYAPP_TOKEN secret to this repository (Settings, Secrets and variables, Actions), then run this again."
+            exit 1
+          fi
+          if ! printf '%s' "$INGEST_URL" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'; then
+            echo "::error::The ingest-url input must be a plain https address."
+            exit 1
+          fi
+          umask 077
+          header="$(mktemp)"
+          trap 'rm -f "$header"' EXIT
+          printf 'Authorization: Bearer %s\n' "$VETMYAPP_TOKEN" > "$header"
+          report="$RUNNER_TEMP/vetmyapp/out/report.json"
+          # GitHub's proof, only for a scan of the default branch (a scheduled run is always on it).
+          if [ "$GITHUB_EVENT_NAME" = schedule ] || { [ -n "${DEFAULT_BRANCH:-}" ] && [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ]; }; then
+            oidc="$(mktemp)"
+            trap 'rm -f "$header" "$oidc"' EXIT
+            printf 'Authorization: bearer %s\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" > "$oidc"
+            body_sha="$(sha256sum < "$report" | cut -d" " -f1)"
+            proof="$(curl -sS --fail --max-time 30 -H @"$oidc" "${ACTIONS_ID_TOKEN_REQUEST_URL:-}&audience=vetmyapp-scan%3A$body_sha" \
+              | node -e 'let s="";process.stdin.on("data",(d)=>{s+=d}).on("end",()=>{try{const v=JSON.parse(s).value;if(typeof v==="string"&&/^[A-Za-z0-9._-]+$/.test(v))process.stdout.write(v)}catch(e){}})')" || proof=""
+            if [ -n "$proof" ]; then
+              echo "::add-mask::$proof"
+              printf 'X-VetMyApp-Proof: %s\n' "$proof" >> "$header"
+            else
+              echo "::warning::GitHub's proof could not be had for this run; VetMyApp will show the report as not verified."
+            fi
+          else
+            echo "Not the default branch: the report is sent without GitHub's proof (VetMyApp shows it as not verified)."
+          fi
+          curl -sS --fail-with-body --max-time 60 --retry 2 --retry-delay 15 \
+            -H @"$header" -H "Content-Type: application/json" \
+            --data-binary @"$report" "$INGEST_URL"
+          echo
+          echo "Sent. The report is in VetMyApp."
