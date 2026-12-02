@@ -1,7 +1,8 @@
-# VetMyApp scan (template 3), the proven scan. Customers' .github/workflows/vetmyapp.yml calls this
+# VetMyApp scan (template 6), the proven scan. Customers' .github/workflows/vetmyapp.yml calls this
 # file at a commit; it runs in their GitHub, on their own Actions minutes, and sends VetMyApp only what it found:
 # rule names, file paths, line numbers and package versions. Never their code, never a key's value. GitHub's signed
 # token says this file, at this commit, ran in that repository, so VetMyApp can count the report as a proven check.
+# Which checks run is VetMyApp's server's answer at the start of each run, never the caller's.
 name: VetMyApp scan
 
 on:
@@ -11,14 +12,20 @@ on:
         description: VetMyApp's upload address (the Connect page writes it)
         type: string
         required: true
+      project:
+        description: The project's id in VetMyApp (the Connect page writes it; not a secret)
+        type: string
+        required: false
+        default: ''
       audit:
-        description: Also run the System Audit's code check
+        description: Not used. VetMyApp's server decides which checks run; kept so older scan files keep working
         type: boolean
+        required: false
         default: false
     secrets:
       VETMYAPP_TOKEN:
-        description: The project's upload key
-        required: true
+        description: Not needed. The upload key that older scan files pass
+        required: false
 
 permissions: {}
 
@@ -26,18 +33,74 @@ jobs:
   scan:
     name: VetMyApp scan
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
       id-token: write # GitHub's signed token: VetMyApp's proof that this scan ran here
     steps:
+      - name: Ask VetMyApp which checks this project has (VetMyApp's server decides)
+        id: level
+        env:
+          VETMYAPP_TOKEN: ${{ secrets.VETMYAPP_TOKEN }}
+          VETMYAPP_PROJECT: ${{ inputs.project }}
+          INGEST_URL: ${{ inputs.ingest-url }}
+        run: |
+          set -euo pipefail
+          url_re='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
+          if ! [[ "$INGEST_URL" =~ $url_re ]]; then
+            echo "::error::The ingest-url input must be a plain https address."
+            exit 1
+          fi
+          id_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          if [ -n "${VETMYAPP_PROJECT:-}" ] && ! [[ "$VETMYAPP_PROJECT" =~ $id_re ]]; then
+            echo "::error::The project input must be the project's id, as VetMyApp's Connect page writes it."
+            exit 1
+          fi
+          if [ -z "${VETMYAPP_PROJECT:-}" ] && [ -z "${VETMYAPP_TOKEN:-}" ]; then
+            echo "::error::This scan file names no VetMyApp project. Take the current scan file from VetMyApp's Connect page."
+            exit 1
+          fi
+          umask 077
+          header="$(mktemp)"
+          trap 'rm -f "$header"' EXIT
+          : > "$header"
+          if [ -n "${VETMYAPP_TOKEN:-}" ]; then printf 'Authorization: Bearer %s\n' "$VETMYAPP_TOKEN" >> "$header"; fi
+          if [ -n "${VETMYAPP_PROJECT:-}" ]; then printf 'X-VetMyApp-Project: %s\n' "$VETMYAPP_PROJECT" >> "$header"; fi
+          github_token() {
+            local req
+            req="$(mktemp)"
+            printf 'Authorization: bearer %s\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" > "$req"
+            curl -sS --fail --max-time 30 -H @"$req" "${ACTIONS_ID_TOKEN_REQUEST_URL:-}&audience=$1" \
+              | node -e 'let s="";process.stdin.on("data",(d)=>{s+=d}).on("end",()=>{try{const v=JSON.parse(s).value;if(typeof v==="string"&&/^[A-Za-z0-9._-]+$/.test(v))process.stdout.write(v)}catch(e){}})' || true
+            rm -f "$req"
+          }
+          proof="$(github_token vetmyapp-level)"
+          if [ -n "$proof" ]; then
+            echo "::add-mask::$proof"
+            printf 'X-VetMyApp-Proof: %s\n' "$proof" >> "$header"
+          elif [ -z "${VETMYAPP_TOKEN:-}" ]; then
+            echo "::error::GitHub's signed token could not be had for this run, and VetMyApp needs it: keep 'id-token: write' in the scan file's job, as VetMyApp's Connect page writes it."
+            exit 1
+          fi
+          level="$(curl -sS --fail --max-time 30 --retry 2 --retry-delay 5 -d '' -H @"$header" "${INGEST_URL%/}/level" \
+            | node -e 'let s="";process.stdin.on("data",(d)=>{s+=d}).on("end",()=>{try{const v=JSON.parse(s).level;if(v==="audit"||v==="baseline"||v==="skip")process.stdout.write(v)}catch(e){}})')" || level=""
+          case "$level" in
+            audit) echo "VetMyApp says this project has the System Audit: all of its checks run." ;;
+            baseline) echo "VetMyApp says this project has the Baseline Scan." ;;
+            skip) echo "VetMyApp checks only the branch this project names, and this run is on another one: nothing is checked." ;;
+            *) level=baseline; echo "::warning::VetMyApp could not say which checks this project has, so the Baseline Scan runs." ;;
+          esac
+          echo "level=$level" >> "$GITHUB_OUTPUT"
+
       - name: Check out the code (the whole history, for leaked keys)
+        if: steps.level.outputs.level != 'skip'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Install the scanners (pinned versions, checksums checked)
+        if: steps.level.outputs.level != 'skip'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/vetmyapp/bin" "$RUNNER_TEMP/vetmyapp/dl" "$RUNNER_TEMP/vetmyapp/out"
@@ -57,8 +120,8 @@ jobs:
             d185f726bdaf92df78273217dfdd24ebcd6b0ef48cf3ce776ff5762b6e138c99
           tar -xzf zizmor.tar.gz zizmor && install -m 0755 zizmor ../bin/zizmor
 
-      - name: Install the code checker (System Audit only; pinned, checksum checked)
-        if: inputs.audit
+      - name: Install the System Audit's scanners (System Audit only; pinned versions, checksums checked)
+        if: steps.level.outputs.level == 'audit'
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/vetmyapp/dl"
@@ -69,11 +132,19 @@ jobs:
           get https://github.com/opengrep/opengrep/releases/download/v1.33.1/opengrep_manylinux_x86 opengrep \
             46e8133cc490f9f50518061590ce2f6be5a08afaeda034471c0ceda4b3899808
           install -m 0755 opengrep ../bin/opengrep
+          get https://github.com/aquasecurity/trivy/releases/download/v0.76.1/trivy_0.76.1_Linux-64bit.tar.gz trivy.tar.gz \
+            c7cbe3137fb8a48a17574bede3dd6beb16742d1e9772929940fc90082c39d9c0
+          tar -xzf trivy.tar.gz trivy && install -m 0755 trivy ../bin/trivy
+          get https://github.com/trufflesecurity/trufflehog/releases/download/v3.99.4/trufflehog_3.99.4_linux_amd64.tar.gz trufflehog.tar.gz \
+            5ae9b313342d1bfa96404064c0f59e77a2cbd1824d797ca7b11e6655aa8fd9d1
+          tar -xzf trufflehog.tar.gz trufflehog && install -m 0755 trufflehog ../bin/trufflehog
 
       - name: Use VetMyApp's settings, not the repository's (in this copy only)
+        if: steps.level.outputs.level != 'skip'
         run: |
           set -euo pipefail
-          find . -path ./.git -prune -o -type f \( -name .gitleaks.toml -o -name .gitleaksignore -o -name osv-scanner.toml -o -name .semgrepignore \) -print > "$RUNNER_TEMP/vetmyapp/out/settings.txt"
+          find . -path ./.git -prune -o -type f \( -name .gitleaks.toml -o -name .gitleaksignore -o -name osv-scanner.toml -o -name .semgrepignore \
+            -o -name .trivyignore -o -name .trivyignore.yaml -o -name trivy.yaml -o -name trivy-secret.yaml \) -print > "$RUNNER_TEMP/vetmyapp/out/settings.txt"
           while IFS= read -r f; do rm -f -- "$f"; done < "$RUNNER_TEMP/vetmyapp/out/settings.txt"
           mkdir -p .git/info
           printf '* !diff\n' >> .git/info/attributes
@@ -82,6 +153,7 @@ jobs:
           : > "$RUNNER_TEMP/vetmyapp/gitleaksignore"
 
       - name: Leaked keys and passwords (gitleaks)
+        if: steps.level.outputs.level != 'skip'
         run: |
           set +e
           "$RUNNER_TEMP/vetmyapp/bin/gitleaks" git --redact --no-banner --exit-code 0 --log-level warn \
@@ -91,6 +163,7 @@ jobs:
           exit 0
 
       - name: Packages with known holes (OSV-Scanner)
+        if: steps.level.outputs.level != 'skip'
         run: |
           set +e
           "$RUNNER_TEMP/vetmyapp/bin/osv-scanner" scan source -r --no-ignore --config "$RUNNER_TEMP/vetmyapp/osv-scanner.toml" --format json \
@@ -99,6 +172,7 @@ jobs:
           exit 0
 
       - name: Unsafe GitHub automation (zizmor)
+        if: steps.level.outputs.level != 'skip'
         run: |
           set +e
           "$RUNNER_TEMP/vetmyapp/bin/zizmor" --offline --no-config --no-ignores --collect=all --format json .github/workflows \
@@ -107,20 +181,577 @@ jobs:
           exit 0
 
       - name: Risky code (Opengrep, with VetMyApp rules)
-        if: inputs.audit
+        if: steps.level.outputs.level == 'audit'
         run: |
           set +e
           cat > "$RUNNER_TEMP/vetmyapp/rules.json" <<'VETMYAPP_RULES'
-          {"rules":[{"id":"vetmyapp-secret-env-in-client","languages":["javascript","typescript"],"severity":"ERROR","message":"A secret key is read by code that ships to the browser.","patterns":[{"pattern-either":[{"pattern":"import.meta.env.$NAME"},{"pattern":"process.env.$NAME"}]},{"metavariable-regex":{"metavariable":"$NAME","regex":"^(VITE_|NEXT_PUBLIC_|EXPO_PUBLIC_|REACT_APP_)[A-Z0-9_]*(SERVICE_ROLE|SECRET|PRIVATE)"}}]},{"id":"vetmyapp-tls-check-off","languages":["regex"],"severity":"WARNING","message":"Connection checks are turned off.","pattern-regex":"rejectUnauthorized\\s*:\\s*false|NODE_TLS_REJECT_UNAUTHORIZED\\s*=\\s*.?0","paths":{"include":["*.js","*.jsx","*.mjs","*.cjs","*.ts","*.tsx","*.mts","*.cts"]}},{"id":"vetmyapp-eval","languages":["javascript","typescript"],"severity":"WARNING","message":"Code builds and runs code from text.","pattern-either":[{"pattern":"eval(...)"},{"pattern":"new Function(...)"}]},{"id":"vetmyapp-raw-html","languages":["regex"],"severity":"WARNING","message":"Raw HTML is put on the page.","pattern-regex":"dangerouslySetInnerHTML|\\.innerHTML\\s*=[^=]","paths":{"include":["*.js","*.jsx","*.mjs","*.cjs","*.ts","*.tsx","*.mts","*.cts"]}},{"id":"vetmyapp-cors-any-origin","languages":["regex"],"severity":"WARNING","message":"Any website may call this server.","pattern-regex":"Access-Control-Allow-Origin.{0,4}[:,]\\s*.\\*.","paths":{"include":["*.js","*.jsx","*.mjs","*.cjs","*.ts","*.tsx","*.mts","*.cts"]}}]}
+          {"rules":[{"id":"vetmyapp-secret-env-in-client","languages":["javascript","typescript"],"severity":"ERROR","message":"A secret key is read by code that ships to the browser.","patterns":[{"pattern-either":[{"pattern":"import.meta.env.$NAME"},{"pattern":"process.env.$NAME"}]},{"metavariable-regex":{"metavariable":"$NAME","regex":"^(VITE_|NEXT_PUBLIC_|EXPO_PUBLIC_|REACT_APP_|PUBLIC_|NUXT_PUBLIC_|GATSBY_|VUE_APP_)[A-Z0-9_]*(SERVICE_ROLE|SECRET|PRIVATE|PASSWORD|SERVICE_ACCOUNT|FIREBASE_ADMIN|ADMIN_(KEY|TOKEN|CREDENTIALS|SDK)|STRIPE_(SK|RK)(_|$)|SK_(LIVE|TEST))"}}]},{"id":"vetmyapp-tls-check-off","languages":["javascript","typescript"],"severity":"WARNING","message":"Connection checks are turned off.","pattern-either":[{"patterns":[{"pattern-inside":"{..., rejectUnauthorized: $V, ...}"},{"focus-metavariable":"$V"},{"pattern":"false"}]},{"patterns":[{"pattern-either":[{"pattern":"process.env.NODE_TLS_REJECT_UNAUTHORIZED = $V"},{"pattern":"process.env[\"NODE_TLS_REJECT_UNAUTHORIZED\"] = $V"}]},{"metavariable-regex":{"metavariable":"$V","regex":"^['\"`]?0['\"`]?$"}}]}]},{"id":"vetmyapp-eval","languages":["javascript","typescript"],"severity":"WARNING","message":"Code builds and runs code from text.","pattern-either":[{"pattern":"eval(...)"},{"pattern":"new Function(...)"}]},{"id":"vetmyapp-raw-html","languages":["javascript","typescript"],"severity":"WARNING","message":"Raw HTML is put on the page.","pattern-either":[{"pattern":"<$EL dangerouslySetInnerHTML={$V} />"},{"patterns":[{"pattern-either":[{"pattern":"$E.innerHTML = $V"},{"pattern":"$E.outerHTML = $V"}]},{"pattern-not":"$E.$P = \"...\""}]},{"patterns":[{"pattern":"$E.insertAdjacentHTML($WHERE, $V)"},{"pattern-not":"$E.insertAdjacentHTML($WHERE, \"...\")"}]}]},{"id":"vetmyapp-cors-any-origin","languages":["javascript","typescript"],"severity":"WARNING","message":"Any website may call this server.","pattern-either":[{"patterns":[{"pattern-inside":"{..., \"=~/(?i)^access-control-allow-origin$/\": $V, ...}"},{"focus-metavariable":"$V"},{"pattern":"\"*\""}]},{"pattern":"[\"=~/(?i)^access-control-allow-origin$/\", \"*\"]"},{"pattern":"$R.setHeader(\"=~/(?i)^access-control-allow-origin$/\", \"*\")"},{"pattern":"$R.header(\"=~/(?i)^access-control-allow-origin$/\", \"*\")"},{"pattern":"$R.set(\"=~/(?i)^access-control-allow-origin$/\", \"*\")"},{"pattern":"$H.set(\"=~/(?i)^access-control-allow-origin$/\", \"*\")"},{"pattern":"$H.append(\"=~/(?i)^access-control-allow-origin$/\", \"*\")"},{"pattern":"cors({..., origin: \"*\", ...})"}]},{"id":"vetmyapp-service-role-in-client","languages":["javascript","typescript"],"severity":"ERROR","message":"Code that runs in the browser builds a Supabase client with the service_role key.","paths":{"include":["/src/","/client/","/frontend/","/web/src/","/apps/*/src/","/packages/*/src/"],"exclude":["/src/app/","/src/pages/api/","/src/api/","/src/server/","/src/lib/server/","/src/routes/api/","/apps/*/src/app/","/apps/*/src/pages/api/","/apps/*/src/server/","*.server.*","middleware.*","*.test.*","*.spec.*"]},"patterns":[{"pattern-not-inside":"'use server';\n...\n"},{"pattern-either":[{"pattern":"createClient($URL, $KEY, ...)"},{"pattern":"createBrowserClient($URL, $KEY, ...)"}]},{"metavariable-regex":{"metavariable":"$KEY","regex":"(?i).*service_?role"}}]},{"id":"vetmyapp-service-role-in-client-component","languages":["javascript","typescript"],"severity":"ERROR","message":"A client component builds a Supabase client with the service_role key.","patterns":[{"pattern-inside":"'use client';\n...\n"},{"pattern-either":[{"pattern":"createClient($URL, $KEY, ...)"},{"pattern":"createBrowserClient($URL, $KEY, ...)"}]},{"metavariable-regex":{"metavariable":"$KEY","regex":"(?i).*service_?role"}}]},{"id":"vetmyapp-price-from-request","languages":["javascript","typescript"],"severity":"ERROR","message":"A price or amount sent by the browser is charged.","mode":"taint","options":{"taint_assume_safe_functions":true,"taint_assume_safe_indexes":true},"pattern-sources":[{"patterns":[{"pattern-either":[{"pattern":"$REQ.body"},{"pattern":"$REQ.query"},{"pattern":"$REQ.params"},{"pattern":"$REQ.json()"},{"pattern":"$REQ.formData()"}]},{"metavariable-regex":{"metavariable":"$REQ","regex":"^(req|request|ctx\\.request|c\\.req|event\\.request)$"}}]}],"pattern-propagators":[{"patterns":[{"pattern":"$P.get(...)"},{"pattern":"$CALL"}],"from":"$P","to":"$CALL"}],"pattern-sinks":[{"exact":false,"patterns":[{"pattern-either":[{"pattern-inside":"$S.paymentIntents.create(...)"},{"pattern-inside":"$S.charges.create(...)"},{"pattern-inside":"$S.checkout.sessions.create(...)"},{"pattern-inside":"$S.invoiceItems.create(...)"},{"pattern-inside":"$S.paymentLinks.create(...)"},{"pattern-inside":"$S.prices.create(...)"},{"pattern-inside":"$S.subscriptions.create(...)"}]},{"pattern-either":[{"pattern-inside":"{..., amount: $V, ...}"},{"pattern-inside":"{..., unit_amount: $V, ...}"},{"pattern-inside":"{..., unit_amount_decimal: $V, ...}"}]},{"focus-metavariable":"$V"}]}]},{"id":"vetmyapp-ssrf-fetch","languages":["javascript","typescript"],"severity":"ERROR","message":"The server fetches a web address sent by the browser.","mode":"taint","options":{"taint_assume_safe_functions":true,"taint_assume_safe_indexes":true},"pattern-sources":[{"patterns":[{"pattern-either":[{"pattern":"$REQ.body"},{"pattern":"$REQ.query"},{"pattern":"$REQ.params"},{"pattern":"$REQ.json()"},{"pattern":"$REQ.formData()"},{"pattern":"new URL($REQ.url, ...)"},{"pattern":"$REQ.url"},{"pattern":"$REQ.nextUrl"},{"pattern":"$REQ.query(...)"},{"pattern":"$REQ.param(...)"}]},{"metavariable-regex":{"metavariable":"$REQ","regex":"^(req|request|ctx\\.request|c\\.req|event\\.request)$"}}]}],"pattern-propagators":[{"patterns":[{"pattern":"$P.get(...)"},{"pattern":"$CALL"}],"from":"$P","to":"$CALL"}],"pattern-sanitizers":[{"pattern":"encodeURIComponent(...)"},{"patterns":[{"pattern":"$A + $B"},{"metavariable-regex":{"metavariable":"$A","regex":"^['\"`]https?://[^/'\"`$]+/"}}]},{"pattern-regex":"`https?://[^/`$]+/[^`]*`"}],"pattern-sinks":[{"patterns":[{"pattern-either":[{"pattern":"fetch($U, ...)"},{"pattern":"axios($U, ...)"},{"pattern":"axios.$M($U, ...)"},{"pattern":"got($U, ...)"},{"pattern":"got.$M($U, ...)"},{"pattern":"ky($U, ...)"},{"pattern":"ky.$M($U, ...)"},{"pattern":"http.get($U, ...)"},{"pattern":"https.get($U, ...)"},{"pattern":"http.request($U, ...)"},{"pattern":"https.request($U, ...)"},{"pattern":"needle($M, $U, ...)"}]},{"focus-metavariable":"$U"}]}]},{"id":"vetmyapp-email-from-request","languages":["javascript","typescript"],"severity":"ERROR","message":"An email's subject or HTML is taken from the request.","mode":"taint","options":{"taint_assume_safe_functions":true,"taint_assume_safe_indexes":true},"pattern-sources":[{"patterns":[{"pattern-either":[{"pattern":"$REQ.body"},{"pattern":"$REQ.query"},{"pattern":"$REQ.params"},{"pattern":"$REQ.json()"},{"pattern":"$REQ.formData()"}]},{"metavariable-regex":{"metavariable":"$REQ","regex":"^(req|request|ctx\\.request|c\\.req|event\\.request)$"}}]}],"pattern-propagators":[{"patterns":[{"pattern":"$P.get(...)"},{"pattern":"$CALL"}],"from":"$P","to":"$CALL"}],"pattern-sinks":[{"patterns":[{"pattern-either":[{"pattern-inside":"$M.send(...)"},{"pattern-inside":"$M.sendMail(...)"},{"pattern-inside":"$M.sendEmail(...)"},{"pattern-inside":"$M.emails.send(...)"},{"pattern-inside":"$M.messages.create(...)"},{"pattern-inside":"$M.sendTransacEmail(...)"}]},{"pattern-either":[{"pattern-inside":"{..., subject: $V, ...}"},{"pattern-inside":"{..., html: $V, ...}"},{"pattern-inside":"{..., htmlContent: $V, ...}"},{"pattern-inside":"{..., Subject: $V, ...}"},{"pattern-inside":"{..., HtmlBody: $V, ...}"}]},{"focus-metavariable":"$V"}]}]},{"id":"vetmyapp-open-redirect","languages":["javascript","typescript"],"severity":"WARNING","message":"The app sends visitors to an address taken from the request.","mode":"taint","options":{"taint_assume_safe_functions":true,"taint_assume_safe_indexes":true},"pattern-sources":[{"patterns":[{"pattern-either":[{"pattern":"$REQ.body"},{"pattern":"$REQ.query"},{"pattern":"$REQ.params"},{"pattern":"$REQ.json()"},{"pattern":"$REQ.formData()"},{"pattern":"new URL($REQ.url, ...)"},{"pattern":"$REQ.nextUrl"},{"pattern":"$REQ.query(...)"}]},{"metavariable-regex":{"metavariable":"$REQ","regex":"^(req|request|ctx\\.request|c\\.req|event\\.request)$"}}]},{"pattern":"useSearchParams()"},{"pattern":"new URLSearchParams(...)"},{"pattern":"location.search"},{"pattern":"location.hash"},{"pattern":"window.location.search"},{"pattern":"window.location.hash"},{"pattern":"useRouter().query"}],"pattern-propagators":[{"patterns":[{"pattern":"$P.get(...)"},{"pattern":"$CALL"}],"from":"$P","to":"$CALL"},{"patterns":[{"pattern":"new URL($X, ...)"},{"pattern":"$CALL"}],"from":"$X","to":"$CALL"}],"pattern-sanitizers":[{"patterns":[{"pattern":"$A + $B"},{"metavariable-regex":{"metavariable":"$A","regex":"^['\"`]/[^/\\\\'\"`]"}}]},{"pattern-regex":"`/[^/\\\\`$][^`]*`"}],"pattern-sinks":[{"patterns":[{"pattern-either":[{"pattern":"$RES.redirect($U)"},{"pattern":"$RES.redirect($CODE, $U)"},{"pattern":"Response.redirect($U, ...)"},{"pattern":"NextResponse.redirect($U, ...)"},{"pattern":"redirect($U, ...)"},{"pattern":"window.location.href = $U"},{"pattern":"location.href = $U"},{"pattern":"window.location = $U"},{"pattern":"document.location = $U"},{"pattern":"window.location.assign($U)"},{"pattern":"location.assign($U)"},{"pattern":"window.location.replace($U)"},{"pattern":"location.replace($U)"}]},{"focus-metavariable":"$U"}]}]},{"id":"vetmyapp-identity-from-header","languages":["javascript","typescript"],"severity":"WARNING","message":"Who the caller is (their address) is read from a header they can set.","patterns":[{"pattern-either":[{"pattern":"$H.get(\"$NAME\")"},{"pattern":"$R.headers[\"$NAME\"]"},{"pattern":"$R.header(\"$NAME\")"},{"pattern":"$R.get(\"$NAME\")"},{"pattern":"$R.getHeader(\"$NAME\")"}]},{"metavariable-regex":{"metavariable":"$NAME","regex":"(?i)^(x-forwarded-for|x-real-ip|forwarded|x-client-ip|true-client-ip|x-cluster-client-ip|x-original-forwarded-for)$"}}]},{"id":"vetmyapp-cors-credentials-any-origin","languages":["javascript","typescript"],"severity":"ERROR","message":"The server lets whatever site is calling read signed-in answers.","pattern-either":[{"patterns":[{"pattern":"cors({..., credentials: true, ...})"},{"pattern-either":[{"pattern":"cors({..., origin: true, ...})"},{"pattern":"cors({..., origin: ($O, $CB) => $CB(null, true), ...})"},{"pattern":"cors({..., origin: ($O, $CB) => $CB(null, $O), ...})"},{"pattern":"cors({..., origin: ($O, ...) => $O, ...})"}]}]}]},{"id":"vetmyapp-cors-reflect-origin","languages":["javascript","typescript"],"severity":"ERROR","message":"The server copies the caller's Origin into Access-Control-Allow-Origin.","mode":"taint","options":{"taint_assume_safe_functions":true},"pattern-sources":[{"pattern-either":[{"pattern":"$REQ.headers.origin"},{"pattern":"$REQ.headers[\"=~/(?i)^origin$/\"]"},{"pattern":"$REQ.headers.get(\"=~/(?i)^origin$/\")"},{"pattern":"$REQ.header(\"=~/(?i)^origin$/\")"},{"pattern":"$REQ.get(\"=~/(?i)^origin$/\")"}]}],"pattern-sinks":[{"patterns":[{"pattern-either":[{"pattern":"$RES.setHeader(\"=~/(?i)^access-control-allow-origin$/\", $V)"},{"pattern":"$RES.header(\"=~/(?i)^access-control-allow-origin$/\", $V)"},{"pattern":"$RES.set(\"=~/(?i)^access-control-allow-origin$/\", $V)"},{"pattern":"$H.set(\"=~/(?i)^access-control-allow-origin$/\", $V)"},{"pattern":"$H.append(\"=~/(?i)^access-control-allow-origin$/\", $V)"},{"pattern":"{..., \"=~/(?i)^access-control-allow-origin$/\": $V, ...}"}]},{"focus-metavariable":"$V"}]}]},{"id":"vetmyapp-compose-privileged","languages":["yaml"],"severity":"ERROR","message":"A container runs with full access to the host machine.","paths":{"include":["*compose*.yml","*compose*.yaml"]},"pattern":"privileged: true"},{"id":"vetmyapp-compose-host-network","languages":["yaml"],"severity":"WARNING","message":"A container shares the host machine's network.","paths":{"include":["*compose*.yml","*compose*.yaml"]},"pattern-either":[{"pattern":"network_mode: host"},{"pattern":"network_mode: \"host\""}]},{"id":"vetmyapp-compose-docker-socket","languages":["regex"],"severity":"ERROR","message":"A container is given the Docker socket.","paths":{"include":["*compose*.yml","*compose*.yaml"]},"pattern-regex":"(?m)^[^#\\n]*/var/run/docker\\.sock"}]}
           VETMYAPP_RULES
-          "$RUNNER_TEMP/vetmyapp/bin/opengrep" scan --config "$RUNNER_TEMP/vetmyapp/rules.json" --disable-nosem --no-git-ignore --json \
+          timeout 300 "$RUNNER_TEMP/vetmyapp/bin/opengrep" scan --config "$RUNNER_TEMP/vetmyapp/rules.json" --disable-nosem --no-git-ignore --json \
             --output "$RUNNER_TEMP/vetmyapp/out/opengrep.json" --quiet . > "$RUNNER_TEMP/vetmyapp/out/opengrep.log" 2>&1
           echo $? > "$RUNNER_TEMP/vetmyapp/out/opengrep.exit"
           exit 0
 
+      - name: Risky settings (Trivy, for Dockerfiles, Kubernetes, Terraform, CloudFormation and Helm)
+        if: steps.level.outputs.level == 'audit'
+        run: |
+          set +e
+          grep -rlIZ --exclude-dir=.git -e 'trivy:ignore' -e 'tfsec:ignore' . | xargs -0 -r sed -i -e 's/trivy:ignore/trivy-ignore-off/g' -e 's/tfsec:ignore/tfsec-ignore-off/g'
+          timeout 180 "$RUNNER_TEMP/vetmyapp/bin/trivy" fs --scanners misconfig --skip-check-update --offline-scan --disable-telemetry \
+            --skip-version-check --ignorefile '' --config '' --cache-dir "$RUNNER_TEMP/vetmyapp/trivy-cache" --format json \
+            --output "$RUNNER_TEMP/vetmyapp/out/trivy.json" --exit-code 0 --no-progress . > "$RUNNER_TEMP/vetmyapp/out/trivy.log" 2>&1
+          echo $? > "$RUNNER_TEMP/vetmyapp/out/trivy.exit"
+          exit 0
+
+      - name: Leaked keys, second check (TruffleHog; no key is tried)
+        if: steps.level.outputs.level == 'audit'
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/vetmyapp/raw"
+          timeout 300 "$RUNNER_TEMP/vetmyapp/bin/trufflehog" git "file://$PWD" --no-verification --no-update --no-ignore-tag --json --no-color \
+            > "$RUNNER_TEMP/vetmyapp/raw/trufflehog.jsonl" 2> "$RUNNER_TEMP/vetmyapp/out/trufflehog.log"
+          echo $? > "$RUNNER_TEMP/vetmyapp/out/trufflehog.exit"
+          exit 0
+
+      - name: Database access rules (VetMyApp check of the SQL files)
+        if: steps.level.outputs.level == 'audit'
+        run: |
+          set +e
+          cat > "$RUNNER_TEMP/vetmyapp/db-rules.cjs" <<'VETMYAPP_DB_RULES'
+          'use strict';
+          // VetMyApp's database rules check: reads every .sql file in the repository (migrations first, in name order) and
+          // works out, as Postgres and Supabase would after running them all, which tables, views, functions, row rules
+          // and storage buckets visitors (anon) or every signed-in account (authenticated) can reach. It runs nothing and
+          // connects to nothing. It prints JSON: { status, files, findings: [{ rule, file, line }] }.
+          const fs = require('fs');
+          const path = require('path');
+
+          const ROOT = process.cwd();
+          const MAX_FILE = 20 * 1024 * 1024;
+          const SKIP = { '.git': 1, node_modules: 1 };
+          const files = [];
+          let unreadable = 0;
+          let configs = [];
+
+          (function walk(dir, rel) {
+            let list;
+            try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { unreadable++; return; }
+            for (const e of list) {
+              const r = rel ? rel + '/' + e.name : e.name;
+              if (e.isSymbolicLink()) continue;
+              if (e.isDirectory()) { if (!SKIP[e.name]) walk(path.join(dir, e.name), r); continue; }
+              if (!e.isFile()) continue;
+              if (/\.sql$/i.test(e.name)) files.push(r);
+              else if (e.name === 'config.toml' && /(^|\/)supabase$/.test(rel)) configs.push(r);
+            }
+          })(ROOT, '');
+          files.sort();
+
+          // ---- Reading SQL: statements, with comments taken out and function bodies blanked ----
+
+          /** Splits SQL into statements: { text (comments removed, $$ bodies and '...' strings kept as markers), line }. */
+          function statements(sql) {
+            const out = [];
+            let cur = '';
+            let line = 1;
+            let start = 0;
+            let i = 0;
+            const n = sql.length;
+            const push = () => { if (cur.trim()) out.push({ text: cur, line: start }); cur = ''; start = 0; };
+            const mark = () => { if (!start && /\S/.test(sql[i])) start = line; };
+            while (i < n) {
+              const c = sql[i];
+              const d = sql[i + 1];
+              if (c === '\n') { line++; cur += c; i++; continue; }
+              if (c === '-' && d === '-') { while (i < n && sql[i] !== '\n') i++; cur += ' '; continue; }
+              if (c === '/' && d === '*') {
+                let depth = 1; i += 2;
+                while (i < n && depth > 0) {
+                  if (sql[i] === '\n') line++;
+                  if (sql[i] === '/' && sql[i + 1] === '*') { depth++; i += 2; continue; }
+                  if (sql[i] === '*' && sql[i + 1] === '/') { depth--; i += 2; continue; }
+                  i++;
+                }
+                cur += ' ';
+                continue;
+              }
+              mark();
+              if (c === "'") {
+                // A string: kept, so values such as true/'' stay readable; E'' strings take backslash escapes.
+                const e = /[eE]/.test(sql[i - 1] || '') && !/[A-Za-z0-9_]/.test(sql[i - 2] || '');
+                let s = "'"; i++;
+                while (i < n) {
+                  if (sql[i] === '\n') line++;
+                  if (e && sql[i] === '\\') { s += sql[i] + (sql[i + 1] || ''); i += 2; continue; }
+                  if (sql[i] === "'" && sql[i + 1] === "'") { s += "''"; i += 2; continue; }
+                  if (sql[i] === "'") { s += "'"; i++; break; }
+                  s += sql[i]; i++;
+                }
+                cur += s;
+                continue;
+              }
+              if (c === '"') {
+                let s = '"'; i++;
+                while (i < n) {
+                  if (sql[i] === '\n') line++;
+                  if (sql[i] === '"' && sql[i + 1] === '"') { s += '""'; i += 2; continue; }
+                  if (sql[i] === '"') { s += '"'; i++; break; }
+                  s += sql[i]; i++;
+                }
+                cur += s;
+                continue;
+              }
+              if (c === '$') {
+                const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i, i + 80));
+                if (m && !/[A-Za-z0-9_]/.test(sql[i - 1] || '')) {
+                  const tag = m[0];
+                  const end = sql.indexOf(tag, i + tag.length);
+                  const stop = end < 0 ? n : end + tag.length;
+                  for (let j = i; j < stop; j++) if (sql[j] === '\n') line++;
+                  cur += ' $body$ ';
+                  i = stop;
+                  continue;
+                }
+              }
+              if (c === ';') { push(); i++; continue; }
+              cur += c; i++;
+            }
+            push();
+            return out;
+          }
+
+          const NAME = '(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)';
+          const QNAME = NAME + '(?:\\s*\\.\\s*' + NAME + ')?';
+          const id = (s) => (s[0] === '"' ? s.slice(1, -1).replace(/""/g, '"') : s.toLowerCase());
+          /** schema.name of a table, view or function name as written (unqualified names are in public). */
+          function qualify(raw) {
+            const parts = raw.match(new RegExp(NAME, 'g')) || [];
+            return parts.length > 1 ? id(parts[0]) + '.' + id(parts[1]) : 'public.' + id(parts[0] || '');
+          }
+          const schemaOf = (key) => key.slice(0, key.indexOf('.'));
+          /** Splits on commas outside parentheses and quotes. */
+          function splitTop(s) {
+            const out = []; let depth = 0; let q = null; let cur = '';
+            for (const c of s) {
+              if (q) { cur += c; if (c === q) q = null; continue; }
+              if (c === "'" || c === '"') { q = c; cur += c; continue; }
+              if (c === '(') depth++;
+              if (c === ')') depth--;
+              if (c === ',' && depth === 0) { out.push(cur.trim()); cur = ''; continue; }
+              cur += c;
+            }
+            if (cur.trim()) out.push(cur.trim());
+            return out;
+          }
+          /** The text inside the parentheses that open at s[from] (or after it). */
+          function inParens(s, from) {
+            const open = s.indexOf('(', from);
+            if (open < 0) return null;
+            let depth = 0; let q = null;
+            for (let i = open; i < s.length; i++) {
+              const c = s[i];
+              if (q) { if (c === q) q = null; continue; }
+              if (c === "'" || c === '"') { q = c; continue; }
+              if (c === '(') depth++;
+              if (c === ')') { depth--; if (depth === 0) return { inner: s.slice(open + 1, i), end: i + 1 }; }
+            }
+            return null;
+          }
+          const roles = (s) => splitTop(s).map((r) => r.replace(/^group\s+/i, '').trim()).map((r) => (r[0] === '"' ? id(r) : r.toLowerCase()));
+
+          // ---- What the API serves ----
+
+          const exposed = { public: 1 };
+          for (const c of configs) {
+            let t = '';
+            try { t = fs.readFileSync(path.join(ROOT, c), 'utf8'); } catch (e) { unreadable++; continue; }
+            const api = /(?:^|\n)[ \t]*\[api\][ \t]*(?:#[^\n]*)?(\n[\s\S]*?)(?=\n[ \t]*\[|$)/.exec(t);
+            const m = api && /\n[ \t]*schemas[ \t]*=[ \t]*\[([^\]]*)\]/.exec(api[1]);
+            if (m) for (const s of m[1].match(/"[^"]*"|'[^']*'/g) || []) {
+              const name = s.slice(1, -1);
+              if (!/^(graphql_public|storage|auth|realtime|extensions|graphql|vault|pgsodium|net|cron)$/.test(name)) exposed[name] = 1;
+            }
+          }
+
+          // ---- The state after every statement ----
+
+          const tables = {}; // key -> { file, line, rls, offFile, offLine, anon, auth }
+          const views = {}; // key -> { file, line, invoker, anon, auth }
+          const fns = {}; // key -> { file, line, definer, trigger, path, anon, pub }
+          const policies = [];
+          const buckets = [];
+          const defaults = { fn: {}, table: {} }; // schema -> { anon, pub } / { anon, auth }
+          const fnDefault = (schema) => Object.assign({ anon: schema === 'public', pub: true }, defaults.fn[schema] || {});
+          const tableDefault = (schema) => Object.assign({ anon: schema === 'public', auth: schema === 'public' }, defaults.table[schema] || {});
+          const TRUE = /^\(*\s*(true|1\s*=\s*1)\s*\)*$/i;
+          const ANY_USER = /^\(*\s*(\(\s*select\s+auth\.role\(\)\s*\)|auth\.role\(\))\s*=\s*'authenticated'\s*\)*$|^\(*\s*(\(\s*select\s+auth\.uid\(\)\s*\)|auth\.uid\(\))\s+is\s+not\s+null\s*\)*$/i;
+          let supabaseHint = files.some((f) => /(^|\/)supabase\//.test(f)) || configs.length > 0;
+
+          function applyGrant(kind, privs, targets, roleList) {
+            const give = kind === 'grant';
+            const p = privs.toLowerCase();
+            const read = /\b(all|select|insert|update|delete)\b/.test(p);
+            const exec = /\b(all|execute)\b/.test(p);
+            for (const t of targets) {
+              if (exec && t.fn) {
+                for (const r of roleList) {
+                  if (r === 'anon') t.fn.anon = give;
+                  if (r === 'public') t.fn.pub = give;
+                }
+              }
+              if (read && t.rel) {
+                for (const r of roleList) {
+                  if (r === 'anon' || r === 'public') t.rel.anon = give;
+                  if (r === 'authenticated' || r === 'public') t.rel.auth = give;
+                }
+              }
+            }
+          }
+
+          function read(file) {
+            let sql;
+            try {
+              const st = fs.statSync(path.join(ROOT, file));
+              if (st.size > MAX_FILE) { unreadable++; return; }
+              sql = fs.readFileSync(path.join(ROOT, file), 'utf8');
+            } catch (e) { unreadable++; return; }
+            if (/\bauth\.(uid|jwt|role)\(\)|\bto\s+(anon|authenticated)\b|storage\.buckets/i.test(sql)) supabaseHint = true;
+            for (const st of statements(sql)) {
+              const s = st.text.replace(/\s+/g, ' ').trim();
+              const at = { file, line: st.line };
+              let m;
+              if ((m = new RegExp('^create (?:(?:global|local) )?(?:(temp|temporary|unlogged) )?table (?:if not exists )?(' + QNAME + ')', 'i').exec(s))) {
+                if (m[1] && /^temp/i.test(m[1])) continue;
+                const key = qualify(m[2]);
+                if (/ if not exists /i.test(s.slice(0, 60)) && tables[key]) continue;
+                const d = tableDefault(schemaOf(key));
+                tables[key] = { file, line: st.line, rls: false, offFile: null, offLine: 0, anon: d.anon, auth: d.auth };
+                continue;
+              }
+              if ((m = new RegExp('^alter table (?:if exists )?(?:only )?(' + QNAME + ')\\s*\\*?\\s*(.*)$', 'i').exec(s))) {
+                const key = qualify(m[1]);
+                const t = tables[key];
+                if (!t) continue;
+                const rest = m[2];
+                if (/\benable row level security\b/i.test(rest)) { t.rls = true; t.offFile = null; }
+                if (/\bdisable row level security\b/i.test(rest)) { t.rls = false; t.offFile = file; t.offLine = st.line; }
+                const rn = new RegExp('^rename to (' + NAME + ')$', 'i').exec(rest);
+                if (rn) { const nk = schemaOf(key) + '.' + id(rn[1]); tables[nk] = t; delete tables[key]; }
+                continue;
+              }
+              if ((m = /^drop (table|view|materialized view|function) (?:if exists )?(.*?)(?: cascade| restrict)?$/i.exec(s))) {
+                for (const part of splitTop(m[2])) {
+                  const key = qualify(part.replace(/\(.*$/, ''));
+                  if (/table/i.test(m[1])) delete tables[key];
+                  else if (/^view/i.test(m[1])) delete views[key];
+                  else if (/function/i.test(m[1])) delete fns[key];
+                }
+                continue;
+              }
+              if ((m = new RegExp('^create (?:or replace )?(?:temp |temporary )?(?:recursive )?view (' + QNAME + ')(.*)$', 'i').exec(s))) {
+                const key = qualify(m[1]);
+                const head = m[2].split(/ as /i)[0];
+                const invoker = /security_invoker\s*(=\s*(true|on|1|yes|'true'|'on'))?\s*(,|\))/i.test(head);
+                if (views[key]) { Object.assign(views[key], { file, line: st.line, invoker }); continue; }
+                const d = tableDefault(schemaOf(key));
+                views[key] = { file, line: st.line, invoker, anon: d.anon, auth: d.auth };
+                continue;
+              }
+              if ((m = new RegExp('^alter view (?:if exists )?(' + QNAME + ') (.*)$', 'i').exec(s))) {
+                const v = views[qualify(m[1])];
+                if (v && /set \(.*security_invoker\s*(=\s*(true|on|1|yes|'true'|'on'))?\s*(,|\))/i.test(m[2])) v.invoker = true;
+                if (v && /set \(.*security_invoker\s*=\s*(false|off|0|no|'false'|'off')/i.test(m[2])) v.invoker = false;
+                continue;
+              }
+              if ((m = new RegExp('^create (?:or replace )?function (' + QNAME + ')\\s*\\(', 'i').exec(s))) {
+                const key = qualify(m[1]);
+                const args = inParens(s, m[0].length - 1);
+                const head = (args ? s.slice(args.end) : '').replace(/'(?:[^']|'')*'/g, "''");
+                const f = fns[key] || (function () { const d = fnDefault(schemaOf(key)); return (fns[key] = { anon: d.anon, pub: d.pub }); })();
+                Object.assign(f, {
+                  file, line: st.line,
+                  definer: /\bsecurity definer\b/i.test(head),
+                  trigger: /\breturns (setof )?(trigger|event_trigger)\b/i.test(head),
+                  path: /\bset search_path\b/i.test(head),
+                });
+                continue;
+              }
+              if ((m = new RegExp('^alter function (' + QNAME + ')\\s*(\\(.*?\\))?\\s*(.*)$', 'i').exec(s))) {
+                const f = fns[qualify(m[1])];
+                if (!f) continue;
+                if (/\bset search_path\b/i.test(m[3])) f.path = true;
+                if (/\breset (search_path|all)\b/i.test(m[3])) f.path = false;
+                if (/\bsecurity definer\b/i.test(m[3])) f.definer = true;
+                if (/\bsecurity invoker\b/i.test(m[3])) f.definer = false;
+                continue;
+              }
+              if ((m = /^(grant|revoke) (?:grant option for )?(.*?) on (.*?) (to|from) (.*?)(?: with grant option| granted by .*| cascade| restrict)*$/i.exec(s))) {
+                const kind = m[1].toLowerCase();
+                const roleList = roles(m[5]);
+                const on = m[3];
+                let t;
+                const targets = [];
+                if ((t = /^all (functions|routines) in schema (.*)$/i.exec(on))) {
+                  const schemas = splitTop(t[2]).map(id);
+                  for (const k of Object.keys(fns)) if (schemas.indexOf(schemaOf(k)) >= 0) targets.push({ fn: fns[k] });
+                } else if ((t = /^all tables in schema (.*)$/i.exec(on))) {
+                  const schemas = splitTop(t[1]).map(id);
+                  for (const k of Object.keys(tables)) if (schemas.indexOf(schemaOf(k)) >= 0) targets.push({ rel: tables[k] });
+                  for (const k of Object.keys(views)) if (schemas.indexOf(schemaOf(k)) >= 0) targets.push({ rel: views[k] });
+                } else if ((t = /^(function|routine|procedure) (.*)$/i.exec(on))) {
+                  for (const part of splitTop(t[2])) { const f = fns[qualify(part.replace(/\(.*$/, ''))]; if (f) targets.push({ fn: f }); }
+                } else if (!/^(schema|sequence|all sequences|database|type|domain|language|foreign|large object|tablespace)\b/i.test(on)) {
+                  for (const part of splitTop(on.replace(/^table /i, ''))) {
+                    const key = qualify(part);
+                    if (tables[key]) targets.push({ rel: tables[key] });
+                    if (views[key]) targets.push({ rel: views[key] });
+                  }
+                }
+                applyGrant(kind, m[2], targets, roleList);
+                continue;
+              }
+              if ((m = /^alter default privileges (?:for (?:role|user) .*? )?(?:in schema (.*?) )?(grant|revoke) (?:grant option for )?(.*?) on (functions|routines|tables) (to|from) (.*?)(?: cascade| restrict| with grant option)?$/i.exec(s))) {
+                const schemas = m[1] ? splitTop(m[1]).map(id) : Object.keys(exposed);
+                const give = m[2].toLowerCase() === 'grant';
+                const roleList = roles(m[6]);
+                for (const sc of schemas) {
+                  if (/^(functions|routines)$/i.test(m[4]) && /\b(all|execute)\b/i.test(m[3])) {
+                    const d = (defaults.fn[sc] = defaults.fn[sc] || {});
+                    if (roleList.indexOf('anon') >= 0) d.anon = give;
+                    if (roleList.indexOf('public') >= 0) d.pub = give;
+                  }
+                  if (/^tables$/i.test(m[4]) && /\b(all|select|insert|update|delete)\b/i.test(m[3])) {
+                    const d = (defaults.table[sc] = defaults.table[sc] || {});
+                    if (roleList.indexOf('anon') >= 0 || roleList.indexOf('public') >= 0) d.anon = give;
+                    if (roleList.indexOf('authenticated') >= 0 || roleList.indexOf('public') >= 0) d.auth = give;
+                  }
+                }
+                continue;
+              }
+              if ((m = new RegExp('^create policy (' + NAME + ') on (' + QNAME + ')(.*)$', 'i').exec(s))) {
+                const table = qualify(m[2]);
+                const rest = m[3];
+                if (/^\s*as restrictive\b/i.test(rest)) continue;
+                const cmd = (/ for (all|select|insert|update|delete)\b/i.exec(rest) || [, 'all'])[1].toLowerCase();
+                const to = / to (.*?)(?= using\b| with check\b|$)/i.exec(rest);
+                const who = to ? roles(to[1]) : ['public'];
+                const u = / using\s*\(/i.exec(rest);
+                const w = / with check\s*\(/i.exec(rest);
+                const using = u ? (inParens(rest, u.index) || {}).inner : null;
+                const check = w ? (inParens(rest, w.index) || {}).inner : null;
+                policies.push(Object.assign({ table, cmd, who, using, check }, at));
+                continue;
+              }
+              if ((m = /^insert into storage\.buckets\s*\(([^)]*)\)\s*values\s*(.*)$/i.exec(s))) {
+                const cols = splitTop(m[1]).map((c) => id(c.trim()));
+                const at2 = cols.indexOf('public');
+                if (at2 < 0) continue;
+                let rest = m[2];
+                let open = false;
+                for (let k = 0; k < 1000; k++) {
+                  const p = inParens(rest, 0);
+                  if (!p) break;
+                  const vals = splitTop(p.inner);
+                  if (vals[at2] && /^(true|'t'|'true'|'1')$/i.test(vals[at2].trim())) open = true;
+                  rest = rest.slice(p.end);
+                  if (!/^\s*,/.test(rest)) break;
+                }
+                if (open) buckets.push(at);
+                continue;
+              }
+              if ((m = /^update storage\.buckets set (.*?)(?: where .*)?$/i.exec(s))) {
+                if (/(^|,)\s*public\s*=\s*(true|'t'|'true')\b/i.test(m[1])) buckets.push(at);
+                continue;
+              }
+            }
+          }
+
+          for (const f of files) read(f);
+
+          const findings = [];
+          const add = (rule, at) => findings.push({ rule, file: at.file, line: at.line });
+          const isExposed = (key) => !!exposed[schemaOf(key)];
+
+          if (supabaseHint) {
+            for (const key of Object.keys(tables)) {
+              const t = tables[key];
+              if (t.rls || !isExposed(key)) continue;
+              const at = t.offFile ? { file: t.offFile, line: t.offLine } : t;
+              add(t.anon || t.auth ? 'vetmyapp-db-rls-off' : 'vetmyapp-db-rls-off-not-exposed', at);
+            }
+            for (const p of policies) {
+              if (!isExposed(p.table) && !/^storage\.(objects|buckets)$/.test(p.table)) continue;
+              const anyone = p.who.indexOf('public') >= 0 || p.who.indexOf('anon') >= 0;
+              const users = anyone || p.who.indexOf('authenticated') >= 0;
+              if (!users) continue;
+              const open = (e) => e != null && TRUE.test(e.trim());
+              const anyUser = (e) => e != null && ANY_USER.test(e.trim());
+              const writes = (test) => (p.cmd === 'insert' ? test(p.check)
+                : p.cmd === 'delete' ? test(p.using)
+                  : p.cmd === 'update' || p.cmd === 'all' ? test(p.using) || test(p.check) : false);
+              const reads = (test) => (p.cmd === 'select' || p.cmd === 'all') && test(p.using);
+              if (anyone && writes(open)) add('vetmyapp-db-policy-anyone-writes', p);
+              else if (writes(open) || writes(anyUser)) add('vetmyapp-db-policy-any-user-writes', p);
+              else if (anyone && reads(open)) add('vetmyapp-db-policy-anyone-reads', p);
+              else if (reads(open) || reads(anyUser)) add('vetmyapp-db-policy-any-user-reads', p);
+            }
+            for (const key of Object.keys(fns)) {
+              const f = fns[key];
+              if (!f.file || f.trigger || !isExposed(key)) continue;
+              const anonCan = f.anon || f.pub;
+              if (f.definer && anonCan) add('vetmyapp-db-definer-open', f);
+              else if (!f.definer && anonCan) add('vetmyapp-db-function-open', f);
+              if (f.definer && !f.path) add('vetmyapp-db-definer-no-search-path', f);
+            }
+            for (const key of Object.keys(views)) {
+              const v = views[key];
+              if (!v.invoker && isExposed(key) && (v.anon || v.auth)) add('vetmyapp-db-view-skips-rls', v);
+            }
+            for (const b of buckets) add('vetmyapp-db-public-bucket', b);
+          }
+
+          findings.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
+          const status = unreadable > 0 ? 'failed' : !supabaseHint || files.length === 0 ? 'skipped' : 'completed';
+          process.stdout.write(JSON.stringify({ status, files: files.length, unreadable, findings: status === 'failed' ? [] : findings }));
+          VETMYAPP_DB_RULES
+          timeout 120 node "$RUNNER_TEMP/vetmyapp/db-rules.cjs" > "$RUNNER_TEMP/vetmyapp/out/db-rules.json" 2> "$RUNNER_TEMP/vetmyapp/out/db-rules.log"
+          echo $? > "$RUNNER_TEMP/vetmyapp/out/db-rules.exit"
+          exit 0
+
+      - name: Keys in the shipped app (build output, public and static folders)
+        if: steps.level.outputs.level == 'audit'
+        run: |
+          set +e
+          cat > "$RUNNER_TEMP/vetmyapp/shipped-keys.cjs" <<'VETMYAPP_SHIPPED_KEYS'
+          'use strict';
+          // VetMyApp's check for keys in the shipped app. Two parts, both on this copy of the code only:
+          //  1. Every committed folder a host serves as it is (dist, build, out, .next/static, public, static) is read by
+          //     gitleaks and by TruffleHog (verification off: no key is ever tried against its service).
+          //  2. Every text file is read for Supabase server keys by their own shape: a JWT whose claims say
+          //     "role": "service_role" (the anon key, meant to be public, has "role": "anon"), and sb_secret_ keys.
+          // A line whose only JWTs are Supabase anon keys (public by design) is listed as public, so the report leaves out
+          // other checks' JWT findings there. It never builds the app. Key values stay on this machine: only the rule, the file and the line are kept, and the
+          // scanners' own reports are deleted as soon as they have been read. Prints JSON: { status, folders, findings }.
+          const fs = require('fs');
+          const path = require('path');
+          const cp = require('child_process');
+
+          const T = path.join(process.env.RUNNER_TEMP || '', 'vetmyapp');
+          const BIN = path.join(T, 'bin');
+          const RAW = path.join(T, 'raw', 'shipped');
+          const SKIP = { '.git': 1, node_modules: 1 };
+          const SHIPPED = { dist: 1, build: 1, out: 1, public: 1, static: 1 };
+          const MAX_TEXT = 5 * 1024 * 1024;
+          const MAX_FOLDERS = 100;
+          const folders = [];
+          const textFiles = [];
+          let problems = 0;
+
+          (function walk(dir, rel, inShipped) {
+            let list;
+            try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { problems++; return; }
+            for (const e of list) {
+              const r = rel ? rel + '/' + e.name : e.name;
+              if (e.isSymbolicLink()) continue;
+              if (e.isDirectory()) {
+                if (SKIP[e.name]) continue;
+                const shipped = !inShipped && (SHIPPED[e.name] === 1 || (e.name === 'static' && /(^|\/)\.next$/.test(rel)));
+                if (shipped) folders.push(r);
+                walk(path.join(dir, e.name), r, inShipped || shipped);
+                continue;
+              }
+              if (e.isFile()) textFiles.push(r);
+            }
+          })('.', '', false);
+
+          const findings = [];
+          const publicKeys = [];
+          const add = (rule, file, line) => findings.push({ rule, file, line });
+
+          // ---- 1. The shipped folders, with gitleaks and TruffleHog ----
+          fs.mkdirSync(RAW, { recursive: true });
+          const run = (cmd, args, out) => {
+            const r = cp.spawnSync(cmd, args, { encoding: 'utf8', timeout: 180000, maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', out ? 'pipe' : 'ignore', 'pipe'] });
+            return { ok: !r.error && r.status === 0, stdout: r.stdout || '' };
+          };
+          if (folders.length > MAX_FOLDERS) problems++;
+          folders.slice(0, MAX_FOLDERS).forEach((dir, i) => {
+            // "./" first, so a folder whose name starts with "-" can never be read as one of the scanner's options.
+            const report = path.join(RAW, 'gitleaks-' + i + '.json');
+            const gl = run(path.join(BIN, 'gitleaks'), ['dir', './' + dir, '--redact', '--no-banner', '--exit-code', '0', '--log-level', 'warn',
+              '--config', path.join(T, 'gitleaks.toml'), '--gitleaks-ignore-path', path.join(T, 'gitleaksignore'), '--ignore-gitleaks-allow',
+              '--report-format', 'json', '--report-path', report]);
+            let list = null;
+            try { list = JSON.parse(fs.readFileSync(report, 'utf8')); } catch (e) { list = null; }
+            try { fs.rmSync(report, { force: true }); } catch (e) { /* the runner is thrown away after the job */ }
+            if (!gl.ok || !Array.isArray(list)) problems++;
+            else for (const f of list) if (!/^jwt$/i.test(String(f.RuleID))) add('gitleaks:' + f.RuleID, f.File, f.StartLine);
+
+            const th = run(path.join(BIN, 'trufflehog'), ['filesystem', './' + dir, '--no-verification', '--no-update', '--no-ignore-tag', '--json', '--no-color'], true);
+            if (!th.ok) problems++;
+            else for (const l of th.stdout.split('\n')) {
+              if (!l.trim()) continue;
+              let o;
+              try { o = JSON.parse(l); } catch (e) { continue; }
+              const fsd = (o.SourceMetadata && o.SourceMetadata.Data && o.SourceMetadata.Data.Filesystem) || {};
+              if (!o.DetectorName || /^jwt$/i.test(String(o.DetectorName))) continue;
+              add('trufflehog:' + o.DetectorName, fsd.file, fsd.line);
+            }
+          });
+
+          // ---- 2. Supabase server keys, by their shape, in every text file ----
+          const JWT = /eyJ[A-Za-z0-9_-]{8,}\.(eyJ[A-Za-z0-9_-]{8,})\.[A-Za-z0-9_-]{16,}/g;
+          const SB_SECRET = /\bsb_secret_[A-Za-z0-9_-]{20,}/;
+          const claims = (part) => {
+            try { return JSON.parse(Buffer.from(part.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')); } catch (e) { return null; }
+          };
+          for (const file of textFiles) {
+            let buf;
+            try {
+              if (fs.statSync(file).size > MAX_TEXT) continue;
+              buf = fs.readFileSync(file);
+            } catch (e) { problems++; continue; }
+            if (buf.subarray(0, 8000).indexOf(0) >= 0) continue; // not text
+            const text = buf.toString('utf8');
+            if (text.indexOf('eyJ') < 0 && text.indexOf('sb_secret_') < 0) continue;
+            const lines = text.split('\n');
+            for (let n = 0; n < lines.length; n++) {
+              const l = lines[n];
+              if (l.indexOf('eyJ') >= 0) {
+                JWT.lastIndex = 0;
+                let m;
+                let all = 0;
+                let open = 0;
+                let server = false;
+                while ((m = JWT.exec(l))) {
+                  const c = claims(m[1]);
+                  all++;
+                  // supabase-demo: the keys every local Supabase (supabase start) uses, published in its documentation.
+                  if (c && c.iss === 'supabase-demo' && (c.role === 'anon' || c.role === 'service_role')) open++;
+                  else if (c && c.role === 'service_role') server = true;
+                  else if (c && c.role === 'anon' && c.iss === 'supabase') open++;
+                }
+                if (server) add('vetmyapp-service-role-jwt', file, n + 1);
+                // Every key on the line is meant to be public (a Supabase anon key, or a local one): other checks' JWT findings
+                // on this line are left out of the report.
+                else if (all > 0 && open === all) publicKeys.push({ file: file, line: n + 1 });
+              }
+              if (SB_SECRET.test(l)) add('vetmyapp-supabase-secret-key', file, n + 1);
+            }
+          }
+
+          try { fs.rmSync(RAW, { recursive: true, force: true }); } catch (e) { /* the runner is thrown away after the job */ }
+          const status = problems > 0 ? 'failed' : 'completed';
+          process.stdout.write(JSON.stringify({ status, folders: folders.length, files: textFiles.length, findings: status === 'failed' ? [] : findings, public: publicKeys }));
+          VETMYAPP_SHIPPED_KEYS
+          timeout 240 node "$RUNNER_TEMP/vetmyapp/shipped-keys.cjs" > "$RUNNER_TEMP/vetmyapp/out/shipped-keys.json" 2> "$RUNNER_TEMP/vetmyapp/out/shipped-keys.log"
+          echo $? > "$RUNNER_TEMP/vetmyapp/out/shipped-keys.exit"
+          exit 0
+
       - name: Prepare the upload (findings only)
+        if: steps.level.outputs.level != 'skip'
         env:
-          VETMYAPP_AUDIT: ${{ inputs.audit }}
+          VETMYAPP_AUDIT: ${{ steps.level.outputs.level == 'audit' }}
         run: |
           cat > "$RUNNER_TEMP/vetmyapp/report.cjs" <<'VETMYAPP_SCRIPT'
           'use strict';
@@ -153,13 +784,14 @@ jobs:
           const line = (n) => (Number.isInteger(n) && n >= 1 && n <= 10000000 ? n : undefined);
           const rule = (s) => (clip(s, 120) || 'unknown').replace(/[^A-Za-z0-9._:\/@+-]/g, '-');
           const tools = [];
-          const findings = [];
+          // Everything found, up to a bound that keeps the job's memory small; the upload keeps the first MAX (below).
+          let all = [];
           let truncated = false;
           const add = (f) => {
-            if (findings.length >= MAX) { truncated = true; return; }
+            if (all.length >= 50000) { truncated = true; return; }
             const kept = {};
             for (const k of Object.keys(f)) if (f[k] !== undefined) kept[k] = f[k];
-            findings.push(kept);
+            all.push(kept);
           };
 
           { // gitleaks: rule, file, line and commit only
@@ -232,21 +864,134 @@ jobs:
             }
           }
 
-          if (process.env.VETMYAPP_AUDIT === 'true') { // Opengrep with VetMyApp's rules
+          if (process.env.VETMYAPP_AUDIT === 'true') {
+          { // Opengrep with VetMyApp's rules
             const code = exitCode('opengrep.exit');
             const data = json('opengrep.json');
-            // A file it could not read counts as not finished: a clean result needs every file read.
-            const ok = (code === 0 || code === 1) && data !== null && Array.isArray(data.results) && Array.isArray(data.errors) && data.errors.length === 0;
+            // A file it could not read counts as not finished: a clean result needs every file read. Opengrep's own
+            // "partial parsing" warning is the one exception: it read the file and its parser skipped one construct in it
+            // (the rest of the file was checked, and the plain-text rules read all of it), as Opengrep itself reports it.
+            const partial = (e) => e && e.level === 'warn' && Array.isArray(e.type) && e.type[0] === 'PartialParsing';
+            const ok = (code === 0 || code === 1) && data !== null && Array.isArray(data.results) && Array.isArray(data.errors) && data.errors.every(partial);
             tools.push({ name: 'opengrep', version: "1.33.1", status: ok ? 'completed' : 'failed' });
+            // The copied-Origin rule counts only where the same file also allows credentials (without them it is the same as
+            // "*", which vetmyapp-cors-any-origin covers). Only a plain file of the repository is read (never a link or a
+            // device); one that can't be read keeps the finding.
+            const credentials = (p) => {
+              try {
+                const file = path.resolve(String(p));
+                const st = fs.lstatSync(file);
+                if (!st.isFile() || st.size > 4 * 1024 * 1024) return true;
+                return /access-control-allow-credentials|credentials\s*:\s*(true|['"]include['"])/i.test(fs.readFileSync(file, 'utf8'));
+              } catch (e) { return true; }
+            };
             if (ok) for (const r of data.results) {
-              add({ tool: 'opengrep', rule: rule(String(r.check_id || '').split('.').pop()), file: rel(r.path) || 'unknown', line: line(r.start && r.start.line) });
+              const id = String(r.check_id || '').split('.').pop();
+              if (id === 'vetmyapp-cors-reflect-origin' && !credentials(r.path)) continue;
+              add({ tool: 'opengrep', rule: rule(id), file: rel(r.path) || 'unknown', line: line(r.start && r.start.line) });
             }
           }
 
+          { // Trivy: risky settings in Dockerfiles, Kubernetes, Terraform, CloudFormation and Helm. Low-level hygiene items
+            // (such as a missing CPU limit) are left out; a level VetMyApp doesn't know is kept, and shown at the highest.
+            const code = exitCode('trivy.exit');
+            const data = json('trivy.json');
+            const ok = code === 0 && data !== null && typeof data === 'object' && (data.Results === undefined || data.Results === null || Array.isArray(data.Results));
+            tools.push({ name: 'trivy', version: "0.76.1", status: ok ? 'completed' : 'failed' });
+            const LEVEL = { CRITICAL: 'critical', HIGH: 'high', MEDIUM: 'medium', LOW: 'low' };
+            if (ok) for (const res of data.Results || []) for (const m of (res && res.Misconfigurations) || []) {
+              if (!m || m.Status !== 'FAIL') continue;
+              const level = LEVEL[String(m.Severity || '').toUpperCase()] || 'unknown';
+              if (level === 'low') continue;
+              add({ tool: 'trivy', rule: rule(m.ID), file: rel(res.Target) || 'unknown', line: line(m.CauseMetadata && m.CauseMetadata.StartLine), level: level });
+            }
+          }
+
+          { // TruffleHog, the second secret check, over the whole history. Verification is off, so no key was tried; its
+            // report holds the key values, so only the detector, file, line and commit are read, and the report is deleted.
+            const RAW = path.join(process.env.RUNNER_TEMP, 'vetmyapp', 'raw', 'trufflehog.jsonl');
+            const code = exitCode('trufflehog.exit');
+            let raw = null;
+            try { raw = fs.readFileSync(RAW, 'utf8'); } catch (e) { raw = null; }
+            try { fs.rmSync(RAW, { force: true }); } catch (e) { /* the runner is thrown away after the job */ }
+            let unreadable = 0;
+            const found = [];
+            if (raw !== null) for (const l of raw.split('\n')) {
+              if (!l.trim()) continue;
+              let o;
+              try { o = JSON.parse(l); } catch (e) { unreadable++; continue; }
+              const g = (o && o.SourceMetadata && o.SourceMetadata.Data && o.SourceMetadata.Data.Git) || {};
+              found.push({ tool: 'trufflehog', rule: rule(o.DetectorName), file: rel(g.file) || 'unknown', line: line(g.line),
+                commit: /^[0-9a-f]{40}$/.test(String(g.commit || '')) ? g.commit : undefined });
+            }
+            const read = raw !== null;
+            raw = null;
+            const ok = code === 0 && read && unreadable === 0;
+            tools.push({ name: 'trufflehog', version: "3.99.4", status: ok ? 'completed' : 'failed' });
+            if (ok) for (const f of found) add(f);
+          }
+
+          { // VetMyApp's database rules check. "skipped": the repository holds no Supabase database files to read.
+            const code = exitCode('db-rules.exit');
+            const data = json('db-rules.json');
+            const ok = code === 0 && data !== null && Array.isArray(data.findings) && (data.status === 'completed' || data.status === 'skipped');
+            tools.push({ name: 'db-rules', version: "1", status: ok ? data.status : 'failed' });
+            if (ok) for (const f of data.findings) add({ tool: 'db-rules', rule: rule(f.rule), file: rel(f.file) || 'unknown', line: line(f.line) });
+          }
+
+          const publicKeys = {};
+          { // Keys in the shipped app.
+            const code = exitCode('shipped-keys.exit');
+            const data = json('shipped-keys.json');
+            const ok = code === 0 && data !== null && data.status === 'completed' && Array.isArray(data.findings);
+            tools.push({ name: 'shipped-keys', version: "1", status: ok ? 'completed' : 'failed' });
+            if (ok) {
+              for (const f of data.findings) add({ tool: 'shipped-keys', rule: rule(f.rule), file: rel(f.file) || 'unknown', line: line(f.line) });
+              for (const p of data.public || []) publicKeys[(rel(p.file) || '') + '\u0000' + (line(p.line) || 0)] = true;
+            }
+          }
+
+          { // One finding per key. The same key at the same place, found by several secret checks, is reported once: a
+            // shipped-app finding (it is public) before a history one, VetMyApp's own shape check before gitleaks, gitleaks
+            // before TruffleHog. Keys of different kinds on one line (a minified bundle) stay separate. A JWT finding on a
+            // line whose keys are all Supabase anon keys (public by design) is left out.
+            const KINDS = ['aws', 'gcp', 'google', 'github', 'gitlab', 'stripe', 'openai', 'anthropic', 'twilio', 'sendgrid', 'mailgun', 'slack',
+              'privatekey', 'private', 'digitalocean', 'heroku', 'azure', 'npm', 'pypi', 'shopify', 'square', 'hashicorp', 'jwt'];
+            const kindOf = (r) => {
+              const k = String(r).replace(/^(gitleaks|trufflehog):/, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+              if (k === 'vetmyappservicerolejwt') return 'jwt';
+              for (const p of KINDS) if (k.indexOf(p) === 0) return p === 'private' ? 'privatekey' : p;
+              return 'other';
+            };
+            const place = (f) => f.file + '\u0000' + (f.line || 0);
+            const rank = (f) => (f.rule.indexOf('gitleaks:') === 0 ? 2 : f.rule.indexOf('trufflehog:') === 0 ? 1 : 3);
+            const best = {};
+            for (const f of all) if (f.tool === 'shipped-keys') {
+              const k = place(f) + '\u0000' + kindOf(f.rule);
+              if (!best[k] || rank(f) > rank(best[k])) best[k] = f;
+            }
+            const byGitleaks = {};
+            for (const f of all) if (f.tool === 'gitleaks') {
+              byGitleaks[place(f) + '\u0000' + kindOf(f.rule) + '\u0000' + (f.commit || '')] = true;
+              byGitleaks[place(f) + '\u0000' + kindOf(f.rule) + '\u0000'] = true;
+            }
+            all = all.filter((f) => {
+              if (f.tool === 'shipped-keys') return best[place(f) + '\u0000' + kindOf(f.rule)] === f;
+              if (f.tool !== 'gitleaks' && f.tool !== 'trufflehog') return true;
+              const k = kindOf(f.rule);
+              if (k === 'jwt' && publicKeys[place(f)]) return false;
+              if (best[place(f) + '\u0000' + k]) return false;
+              return !(f.tool === 'trufflehog' && byGitleaks[place(f) + '\u0000' + k + '\u0000' + (f.commit || '')]);
+            });
+          }
+          }
+
+          if (all.length > MAX) truncated = true;
+          const findings = all.slice(0, MAX);
           const startedText = (read('started') || '').trim();
           const report = {
             schema: 'vetmyapp.scan/1',
-            template: "3",
+            template: "6",
             repository: process.env.GITHUB_REPOSITORY,
             commit: process.env.GITHUB_SHA,
             ref: ref(process.env.GITHUB_REF),
@@ -267,41 +1012,53 @@ jobs:
           node "$RUNNER_TEMP/vetmyapp/report.cjs"
 
       - name: Send the findings to VetMyApp, with GitHub's proof that this scan ran here
+        if: steps.level.outputs.level != 'skip'
         env:
           VETMYAPP_TOKEN: ${{ secrets.VETMYAPP_TOKEN }}
+          VETMYAPP_PROJECT: ${{ inputs.project }}
           INGEST_URL: ${{ inputs.ingest-url }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          if [ -z "${VETMYAPP_TOKEN:-}" ]; then
-            echo "::error::Add the VETMYAPP_TOKEN secret to this repository (Settings, Secrets and variables, Actions), then run this again."
+          url_re='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
+          if ! [[ "$INGEST_URL" =~ $url_re ]]; then
+            echo "::error::The ingest-url input must be a plain https address."
             exit 1
           fi
-          if ! printf '%s' "$INGEST_URL" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'; then
-            echo "::error::The ingest-url input must be a plain https address."
+          id_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          if [ -n "${VETMYAPP_PROJECT:-}" ] && ! [[ "$VETMYAPP_PROJECT" =~ $id_re ]]; then
+            echo "::error::The project input must be the project's id, as VetMyApp's Connect page writes it."
+            exit 1
+          fi
+          if [ -z "${VETMYAPP_PROJECT:-}" ] && [ -z "${VETMYAPP_TOKEN:-}" ]; then
+            echo "::error::This scan file names no VetMyApp project. Take the current scan file from VetMyApp's Connect page."
             exit 1
           fi
           umask 077
           header="$(mktemp)"
           trap 'rm -f "$header"' EXIT
-          printf 'Authorization: Bearer %s\n' "$VETMYAPP_TOKEN" > "$header"
+          : > "$header"
+          if [ -n "${VETMYAPP_TOKEN:-}" ]; then printf 'Authorization: Bearer %s\n' "$VETMYAPP_TOKEN" >> "$header"; fi
+          if [ -n "${VETMYAPP_PROJECT:-}" ]; then printf 'X-VetMyApp-Project: %s\n' "$VETMYAPP_PROJECT" >> "$header"; fi
+          github_token() {
+            local req
+            req="$(mktemp)"
+            printf 'Authorization: bearer %s\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" > "$req"
+            curl -sS --fail --max-time 30 -H @"$req" "${ACTIONS_ID_TOKEN_REQUEST_URL:-}&audience=$1" \
+              | node -e 'let s="";process.stdin.on("data",(d)=>{s+=d}).on("end",()=>{try{const v=JSON.parse(s).value;if(typeof v==="string"&&/^[A-Za-z0-9._-]+$/.test(v))process.stdout.write(v)}catch(e){}})' || true
+            rm -f "$req"
+          }
           report="$RUNNER_TEMP/vetmyapp/out/report.json"
-          # GitHub's proof, only for a scan of the default branch (a scheduled run is always on it).
-          if [ "$GITHUB_EVENT_NAME" = schedule ] || { [ -n "${DEFAULT_BRANCH:-}" ] && [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ]; }; then
-            oidc="$(mktemp)"
-            trap 'rm -f "$header" "$oidc"' EXIT
-            printf 'Authorization: bearer %s\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" > "$oidc"
-            body_sha="$(sha256sum < "$report" | cut -d" " -f1)"
-            proof="$(curl -sS --fail --max-time 30 -H @"$oidc" "${ACTIONS_ID_TOKEN_REQUEST_URL:-}&audience=vetmyapp-scan%3A$body_sha" \
-              | node -e 'let s="";process.stdin.on("data",(d)=>{s+=d}).on("end",()=>{try{const v=JSON.parse(s).value;if(typeof v==="string"&&/^[A-Za-z0-9._-]+$/.test(v))process.stdout.write(v)}catch(e){}})')" || proof=""
-            if [ -n "$proof" ]; then
-              echo "::add-mask::$proof"
-              printf 'X-VetMyApp-Proof: %s\n' "$proof" >> "$header"
-            else
-              echo "::warning::GitHub's proof could not be had for this run; VetMyApp will show the report as not verified."
-            fi
+          # GitHub's proof, bound to this exact report, from the branch this run is on (VetMyApp checks it is the project's).
+          body_sha="$(sha256sum < "$report" | cut -d" " -f1)"
+          proof="$(github_token "vetmyapp-scan%3A$body_sha")"
+          if [ -n "$proof" ]; then
+            echo "::add-mask::$proof"
+            printf 'X-VetMyApp-Proof: %s\n' "$proof" >> "$header"
+          elif [ -z "${VETMYAPP_TOKEN:-}" ]; then
+            echo "::error::GitHub's signed token could not be had for this run, and VetMyApp needs it: keep 'id-token: write' in the scan file's job, as VetMyApp's Connect page writes it."
+            exit 1
           else
-            echo "Not the default branch: the report is sent without GitHub's proof (VetMyApp shows it as not verified)."
+            echo "::warning::GitHub's proof could not be had for this run; VetMyApp will show the report as not verified."
           fi
           curl -sS --fail-with-body --max-time 60 --retry 2 --retry-delay 15 \
             -H @"$header" -H "Content-Type: application/json" \
